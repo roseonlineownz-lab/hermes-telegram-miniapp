@@ -1,10 +1,30 @@
 import { useEffect, useState, useRef } from "react";
-import { Send, StopCircle, Paperclip, X } from "lucide-react";
+import { Send, StopCircle, Paperclip, X, Mic, MicOff, Volume2, VolumeX } from "lucide-react";
 import { api } from "@/lib/api";
 import type { ModelInfo } from "@/lib/api";
 import { Markdown } from "@/components/Markdown";
 import { DnaLoader } from "@/components/DnaLoader";
 import { Button } from "@/components/ui/button";
+
+interface MiniSpeechRecognitionResult {
+  readonly isFinal: boolean;
+  readonly [index: number]: { readonly transcript: string };
+}
+interface MiniSpeechRecognitionEvent {
+  readonly resultIndex: number;
+  readonly results: ArrayLike<MiniSpeechRecognitionResult>;
+}
+interface MiniSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((e: MiniSpeechRecognitionEvent) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+type SpeechRecognitionCtor = new () => MiniSpeechRecognition;
 
 interface ChatMsg {
   role: "user" | "assistant" | "system" | "command";
@@ -17,10 +37,54 @@ export default function ChatPage() {
   const [streaming, setStreaming] = useState(false);
   const [modelInfo, setModelInfo] = useState<ModelInfo | null>(null);
   const [attachedFile, setAttachedFile] = useState<{ name: string; dataUrl: string } | null>(null);
+  const [listening, setListening] = useState(false);
+  const [speakReplies, setSpeakReplies] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("hermes:speakReplies") === "1";
+    } catch {
+      return false;
+    }
+  });
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const sessionIdRef = useRef<string | null>(null);
+  const recognitionRef = useRef<MiniSpeechRecognition | null>(null);
+
+  const toggleVoiceInput = (): void => {
+    const w = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor;
+      webkitSpeechRecognition?: SpeechRecognitionCtor;
+    };
+    const SR = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!SR) {
+      alert("Voice input not supported in this browser.");
+      return;
+    }
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const r = new SR();
+    r.lang = navigator.language || "en-US";
+    r.continuous = false;
+    r.interimResults = true;
+    let finalText = "";
+    r.onresult = (e: MiniSpeechRecognitionEvent): void => {
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const piece = e.results[i][0].transcript;
+        if (e.results[i].isFinal) finalText += piece;
+        else interim += piece;
+      }
+      setInput((finalText + interim).trim());
+    };
+    r.onerror = (): void => setListening(false);
+    r.onend = (): void => setListening(false);
+    recognitionRef.current = r;
+    setListening(true);
+    r.start();
+  };
 
   useEffect(() => {
     api.getModelInfo().then(setModelInfo).catch(() => {});
@@ -139,6 +203,29 @@ export default function ChatPage() {
     abortRef.current = null;
     setStreaming(false);
     inputRef.current?.focus();
+
+    if (speakReplies && assistantContent && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(assistantContent);
+        utter.lang = navigator.language || "en-US";
+        utter.rate = 1.0;
+        window.speechSynthesis.speak(utter);
+      } catch {}
+    }
+  };
+
+  const toggleSpeakReplies = (): void => {
+    setSpeakReplies((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("hermes:speakReplies", next ? "1" : "0");
+      } catch {}
+      if (!next && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      return next;
+    });
   };
 
   const handleKey = (e: React.KeyboardEvent) => {
@@ -216,6 +303,25 @@ export default function ChatPage() {
       <div className="flex items-end gap-2 px-4 py-3 border-t border-border shrink-0">
         <Button variant="ghost" size="icon" className="shrink-0 h-9 w-9" onClick={handleFileAttach}>
           <Paperclip className="h-4 w-4" />
+        </Button>
+        <Button
+          variant={listening ? "destructive" : "ghost"}
+          size="icon"
+          className="shrink-0 h-9 w-9"
+          onClick={toggleVoiceInput}
+          disabled={streaming}
+          title={listening ? "Stop listening" : "Voice input"}
+        >
+          {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+        </Button>
+        <Button
+          variant={speakReplies ? "default" : "ghost"}
+          size="icon"
+          className="shrink-0 h-9 w-9"
+          onClick={toggleSpeakReplies}
+          title={speakReplies ? "Stop speaking replies" : "Speak replies"}
+        >
+          {speakReplies ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
         </Button>
         <textarea
           ref={inputRef}
